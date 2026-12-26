@@ -1,0 +1,71 @@
+# Backup monitoring alerts (Prometheus rule format).
+#
+# EXAMPLE / TEMPLATE: these rules read metrics that the backup job must
+# publish. scripts/backup_db.sh writes them to a node_exporter textfile
+# when BACKUP_METRICS_FILE is set (point it at the textfile collector
+# directory, e.g. /var/lib/node_exporter/textfile_collector/kor_backup.prom):
+#
+#   kor_backup_last_success_timestamp_seconds
+#   kor_backup_last_size_bytes
+#
+# Nothing in this repository provisions Prometheus, node_exporter, or the
+# S3 bucket; wire this file into your existing Prometheus rule_files and
+# adjust the staleness threshold to your schedule:
+#   daily backup  -> alert after 26h (default below)
+#   hourly backup -> alert after 2h to protect the 1h RPO target
+# See docs/DISASTER_RECOVERY.md §1-§2 and docs/OPERATIONS.md.
+groups:
+  - name: kor-assetforge-backup-alerts
+    interval: 1m
+    rules:
+      # No successful backup has ever been reported (job never ran, or the
+      # metrics file/exporter is broken). Absence must alert, not stay silent.
+      - alert: DatabaseBackupMetricAbsent
+        expr: absent(kor_backup_last_success_timestamp_seconds)
+        for: 15m
+        labels:
+          severity: critical
+          component: database-backup
+        annotations:
+          summary: "No database backup success metric is being reported"
+          description: >-
+            kor_backup_last_success_timestamp_seconds is absent for 15m.
+            Check that scripts/backup_db.sh is scheduled, BACKUP_METRICS_FILE
+            points at the node_exporter textfile directory, and the exporter
+            is scraping it. See docs/DISASTER_RECOVERY.md.
+          runbook_url: "docs/DISASTER_RECOVERY.md#2-backup-system-overview"
+
+      # Last successful backup is too old for the schedule. 26h assumes the
+      # daily 03:00 UTC backup; use 2h if running hourly for a 1h RPO.
+      - alert: DatabaseBackupStale
+        expr: |
+          time() - kor_backup_last_success_timestamp_seconds > 26 * 3600
+        for: 5m
+        labels:
+          severity: critical
+          component: database-backup
+        annotations:
+          summary: "Last successful database backup is over 26 hours old"
+          description: >-
+            RPO is degrading: no successful backup for
+            {{ $value | humanizeDuration }}. Run scripts/backup_db.sh
+            manually, then check cron/scheduler logs and S3 upload errors.
+          runbook_url: "docs/DISASTER_RECOVERY.md#backup-failure-handling"
+
+      # A backup that suddenly shrinks usually means a partial/empty dump
+      # or a wrong (empty) database was backed up.
+      - alert: DatabaseBackupSizeAnomaly
+        expr: |
+          kor_backup_last_size_bytes
+            < 0.5 * avg_over_time(kor_backup_last_size_bytes[7d])
+        for: 5m
+        labels:
+          severity: warning
+          component: database-backup
+        annotations:
+          summary: "Latest database backup is less than half its 7-day average size"
+          description: >-
+            Latest backup is {{ $value | humanize1024 }}B. Verify the dump
+            with pg_restore -l and confirm DATABASE_URL/PGDATABASE points at
+            the production database before relying on it.
+          runbook_url: "docs/DISASTER_RECOVERY.md#4-restore-verification-checklist"
