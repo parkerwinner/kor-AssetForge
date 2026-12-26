@@ -170,12 +170,7 @@ func (h *AssetHandler) TokenizeAsset(c *gin.Context) {
 	c.Set("audit_asset_id", asset.ID)
 	middleware.SetAssetAuditState(c, nil, asset)
 
-	if h.redisClient != nil {
-		ctx := context.Background()
-		if err := h.redisClient.Del(ctx, "kor:asset:list:page1").Err(); err != nil {
-			log.Printf("Warning: failed to invalidate cache for list: %v", err)
-		}
-	}
+	h.invalidateAssetListCache()
 
 	params := []interface{}{req.Name, req.Symbol, req.TotalSupply, req.IssuerAccount}
 	txHash, err := h.stellarClient.InvokeContract(h.assetTokenContractID, "mint", params)
@@ -200,39 +195,176 @@ func (h *AssetHandler) TokenizeAsset(c *gin.Context) {
 	})
 }
 
-// ListAssets returns all assets with pagination
+// assetSortColumns is the allowlist for ?sort=field:direction (#30).
+// "value" is the issue's example name; assets have no value column, so it
+// maps to total_supply, the closest stored magnitude. Raw client input is
+// never interpolated into ORDER BY -- only these constants are.
+var assetSortColumns = map[string]string{
+	"value":        "total_supply",
+	"total_supply": "total_supply",
+	"name":         "name",
+	"created_at":   "created_at",
+	"updated_at":   "updated_at",
+	"id":           "id",
+}
+
+// parseAssetSort validates "field", "field:asc" or "field:desc" and returns
+// a safe ORDER BY clause built only from allowlisted constants.
+func parseAssetSort(sortParam string) (string, error) {
+	if sortParam == "" {
+		return "id asc", nil
+	}
+	field, direction, hasDirection := strings.Cut(strings.ToLower(strings.TrimSpace(sortParam)), ":")
+	column, ok := assetSortColumns[field]
+	if !ok {
+		return "", fmt.Errorf("invalid sort field %q: allowed fields are value, total_supply, name, created_at, updated_at, id", field)
+	}
+	if !hasDirection {
+		direction = "asc"
+	}
+	if direction != "asc" && direction != "desc" {
+		return "", fmt.Errorf("invalid sort direction %q: use asc or desc", direction)
+	}
+	// Stable tie-breaker so equal values paginate deterministically.
+	return column + " " + direction + ", id asc", nil
+}
+
+// assetListCacheKey keys the Redis cache by every parameter that changes the
+// result set. Previously a single constant key ("kor:asset:list:page1") was
+// served for ANY request once populated, so page 2 / filtered / sorted
+// requests silently received the cached default page-1 payload (#30).
+func assetListCacheKey(page, limit int, typ, status, sortParam string) string {
+	return fmt.Sprintf("kor:asset:list:p=%d:l=%d:type=%s:status=%s:sort=%s",
+		page, limit, typ, status, sortParam)
+}
+
+// invalidateAssetListCache drops every cached list variant (and the legacy
+// constant key) after a write.
+func (h *AssetHandler) invalidateAssetListCache() {
+	if h.redisClient == nil {
+		return
+	}
+	ctx := context.Background()
+	iter := h.redisClient.Scan(ctx, 0, "kor:asset:list:*", 100).Iterator()
+	for iter.Next(ctx) {
+		if err := h.redisClient.Del(ctx, iter.Val()).Err(); err != nil {
+			log.Printf("Warning: failed to invalidate cache %s: %v", iter.Val(), err)
+		}
+	}
+	if err := iter.Err(); err != nil {
+		log.Printf("Warning: failed to scan asset list cache: %v", err)
+	}
+}
+
+// ListAssets returns assets with pagination, type/status filtering and sorting
 // @Summary List all assets
-// @Description Get a paginated list of all tokenized assets
+// @Description Get a paginated, optionally filtered/sorted list of tokenized assets
 // @Tags assets
 // @Accept json
 // @Produce json
 // @Param page query int false "Page number" default(1)
-// @Param limit query int false "Page size" default(20) maximum(100)
+// @Param limit query int false "Page size (max 100)" default(20)
+// @Param type query string false "Filter by asset type, e.g. real_estate"
+// @Param status query string false "active (verified) or inactive (unverified)"
+// @Param sort query string false "field:asc|desc; fields: value,total_supply,name,created_at,updated_at,id"
 // @Success 200 {object} utils.Pagination
+// @Failure 400 {object} apperrors.ErrorResponse
 // @Failure 500 {object} apperrors.ErrorResponse
 // @Router /assets [get]
 func (h *AssetHandler) ListAssets(c *gin.Context) {
-	var query validator.PaginationQuery
+	// Parse and validate FIRST: invalid params must 400 even when a cached
+	// payload exists, and the cache key depends on the validated params.
+	var query validator.AssetListQuery
 	if err := c.ShouldBindQuery(&query); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-
+	// binding:"omitempty,min=1" cannot distinguish absent from explicit 0,
+	// and #30 requires 400 for invalid params -- check presence explicitly.
+	if _, present := c.GetQuery("page"); present && query.Page < 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "page must be >= 1"})
+		return
+	}
+	if _, present := c.GetQuery("limit"); present && query.Limit < 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "limit must be >= 1"})
+		return
+	}
 	page := query.Page
 	if page == 0 {
 		page = 1
 	}
-	if query.Limit == 0 {
-		query.Limit = query.PageSize
+	limit := query.Limit
+	if limit == 0 {
+		limit = 20 // default per #30
 	}
-	limit := clampPageLimit(query.Limit)
+	limit = clampPageLimit(limit)
+	typ := strings.ToLower(strings.TrimSpace(query.Type))
+	status := strings.ToLower(strings.TrimSpace(query.Status))
+	sortParam := strings.ToLower(strings.TrimSpace(query.Sort))
+
+	orderBy, err := parseAssetSort(sortParam)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	// Assets have no status column: active == verified (tokenization
+	// confirmed on-chain), inactive == not yet verified.
+	var verified *bool
+	switch status {
+	case "":
+	case "active", "verified":
+		v := true
+		verified = &v
+	case "inactive", "unverified", "pending":
+		v := false
+		verified = &v
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status: use active or inactive"})
+		return
+	}
+
+	cacheKey := assetListCacheKey(page, limit, typ, status, sortParam)
+	if h.redisClient != nil {
+		cachedData, err := h.redisClient.Get(c.Request.Context(), cacheKey).Result()
+		if err == nil {
+			c.Data(http.StatusOK, "application/json", []byte(cachedData))
+			return
+		} else if err != redis.Nil {
+			log.Printf("Redis error on Get %s: %v", cacheKey, err)
+		}
+	}
+
+	dbQuery := h.db.Model(&models.Asset{})
+	if typ != "" {
+		dbQuery = dbQuery.Where("asset_type = ?", typ)
+	}
+	if verified != nil {
+		dbQuery = dbQuery.Where("verified = ?", *verified)
+	}
+	dbQuery = dbQuery.Order(orderBy)
 
 	var assets []models.Asset
 	var total int64
-	paginationRes, err := utils.Paginate(h.db.Model(&models.Asset{}), c, page, limit, &total, &assets)
+	// utils.Paginate counts the filtered query (total reflects filters, not
+	// the whole table) and returns data + total/page/limit/total_pages/
+	// has_next/has_prev/links -- the existing response shape, kept for
+	// backward compatibility.
+	paginationRes, err := utils.Paginate(dbQuery, c, page, limit, &total, &assets)
 	if err != nil {
 		apperrors.AbortWithError(c, apperrors.Wrap(err, apperrors.CodeDatabaseError, "Failed to fetch assets", http.StatusInternalServerError))
 		return
+	}
+	if assets == nil {
+		assets = []models.Asset{}
+		paginationRes.Data = assets
+	}
+
+	if h.redisClient != nil {
+		if jsonData, err := json.Marshal(paginationRes); err == nil {
+			if err := h.redisClient.Set(c.Request.Context(), cacheKey, jsonData, 5*time.Minute).Err(); err != nil {
+				log.Printf("Warning: failed to cache list: %v", err)
+			}
+		}
 	}
 
 	c.JSON(http.StatusOK, paginationRes)

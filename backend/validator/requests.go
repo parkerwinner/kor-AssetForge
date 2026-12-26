@@ -36,6 +36,19 @@ type PaginationQuery struct {
 	PageSize int `form:"page_size" binding:"omitempty,min=1,max=100"`
 }
 
+// AssetListQuery validates GET /assets pagination, filtering and sorting
+// parameters (#30). Type maps to assets.asset_type; Status is validated
+// against an allowlist in the handler (active/inactive) because assets have
+// no status column -- it maps to the verified flag. Sort is validated
+// against a field allowlist in the handler, never interpolated raw.
+type AssetListQuery struct {
+	Page   int    `form:"page" binding:"omitempty,min=1"`
+	Limit  int    `form:"limit" binding:"omitempty,min=1,max=100"`
+	Type   string `form:"type" binding:"omitempty,max=64"`
+	Status string `form:"status" binding:"omitempty,max=32"`
+	Sort   string `form:"sort" binding:"omitempty,max=64"`
+}
+
 // TransactionQuery validates transaction list query parameters.
 type TransactionQuery struct {
 	AssetID uint   `form:"asset_id" binding:"omitempty,gt=0"`
