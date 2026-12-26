@@ -23,8 +23,11 @@ type ValidationErrorResponse struct {
 	Errors  []FieldError `json:"errors,omitempty"`
 }
 
-// NewValidationError converts a validator.ValidationErrors or binding error into a 400 response.
-func NewValidationError(err error) ValidationErrorResponse {
+// NewValidationErrorResponse converts a validator.ValidationErrors or binding
+// error into a 400 response. (Named distinctly from NewValidationError in
+// errors.go, which builds an *AppError; Go has no overloads, so the previous
+// duplicate name did not compile.)
+func NewValidationErrorResponse(err error) ValidationErrorResponse {
 	resp := ValidationErrorResponse{
 		Code:    CodeValidationFailed,
 		Message: "Request validation failed",
@@ -64,7 +67,7 @@ func formatFieldMessage(fe validator.FieldError) string {
 		return fmt.Sprintf("%s must be a valid URL", fe.Field())
 	case "stellar_address":
 		return fmt.Sprintf("%s must be a valid Stellar Ed25519 public key", fe.Field())
-	case "stellar_asset_code":
+	case "stellar_asset_code", "asset_code":
 		return fmt.Sprintf("%s must be 1-12 alphanumeric characters", fe.Field())
 	default:
 		if fe.Param() != "" {

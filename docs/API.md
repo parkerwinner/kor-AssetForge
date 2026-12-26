@@ -21,6 +21,40 @@ Protected endpoints require a bearer token:
 Authorization: Bearer <access_token>
 ```
 
+## Request validation
+
+State-changing requests (`POST`/`PUT`/`PATCH`) with a JSON body are
+validated before the handler runs:
+
+- A body that is present must be valid JSON and a JSON object or array.
+  Malformed JSON, `null` and scalar bodies are rejected with `400`
+  instead of reaching a handler as a zero-value struct.
+- Auth endpoints (`/auth/register`, `/auth/login`, `/auth/refresh`,
+  `/auth/verify-email`, `/auth/forgot-password`, `/auth/reset-password`)
+  additionally validate required fields and formats: `email` must be a
+  valid email address, `password` on register/reset must be at least 8
+  characters, `username` 3-50 characters, and `stellar_address` on
+  register must be a checksum-valid Stellar account address.
+- Other endpoints keep their handler-level binding validation; new
+  endpoints should declare `binding:"required,..."` tags (including the
+  custom `stellar_address` and `asset_code` tags, where asset codes are
+  1-12 alphanumeric characters) and be wired with the typed validation
+  middleware.
+
+Validation failures return `400` with per-field details:
+
+```json
+{
+  "code": "validation_failed",
+  "message": "Request validation failed",
+  "status": 400,
+  "errors": [
+    { "field": "email", "tag": "email", "message": "email must be a valid email address" },
+    { "field": "password", "tag": "required", "message": "password is required" }
+  ]
+}
+```
+
 ## Pagination
 
 List endpoints accept the following query parameters:

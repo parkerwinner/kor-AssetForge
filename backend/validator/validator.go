@@ -8,8 +8,8 @@ import (
 
 	"github.com/gin-gonic/gin/binding"
 	validatorpkg "github.com/go-playground/validator/v10"
-	"github.com/stellar/go/keypair"
 	"github.com/parkerwinner/kor-AssetForge/utils"
+	"github.com/parkerwinner/kor-AssetForge/validators"
 )
 
 var validate *validatorpkg.Validate
@@ -22,6 +22,12 @@ func Init() error {
 	}
 
 	if err := validate.RegisterValidation("stellar_address", stellarAddress); err != nil {
+		return err
+	}
+	if err := validate.RegisterValidation("asset_code", assetCode); err != nil {
+		return err
+	}
+	if err := validate.RegisterValidation("stellar_asset_code", assetCode); err != nil {
 		return err
 	}
 	if err := validate.RegisterValidation("no_html", noHTML); err != nil {
@@ -112,11 +118,12 @@ func sanitizeValue(v reflect.Value) {
 
 func stellarAddress(fl validatorpkg.FieldLevel) bool {
 	addr, ok := fl.Field().Interface().(string)
-	if !ok || strings.TrimSpace(addr) == "" {
-		return false
-	}
-	_, err := keypair.ParseAddress(strings.TrimSpace(addr))
-	return err == nil
+	return ok && validators.IsValidStellarAddress(strings.TrimSpace(addr))
+}
+
+func assetCode(fl validatorpkg.FieldLevel) bool {
+	code, ok := fl.Field().Interface().(string)
+	return ok && validators.IsValidAssetCode(code)
 }
 
 func noHTML(fl validatorpkg.FieldLevel) bool {
