@@ -14,6 +14,11 @@ import (
 // retries and circuit breaking (#475).
 func NewHorizonClient(horizonURL string, cfg RetryConfig, logger *zap.Logger) *horizonclient.Client {
 	cfg = cfg.withDefaults()
+	if horizonURL == "" {
+		// Preserve the previous public-testnet default for direct callers;
+		// config.InitStellarClient passes the utils client's URL through.
+		horizonURL = horizonclient.DefaultTestNetClient.HorizonURL
+	}
 	return &horizonclient.Client{
 		HorizonURL: horizonURL,
 		HTTP: &http.Client{

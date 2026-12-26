@@ -111,7 +111,7 @@ Horizon client (`backend/services/stellar/client.go`, `retry.go`), so every
 
 | Failure                                   | Retried? | Notes                                                 |
 | ----------------------------------------- | -------- | ----------------------------------------------------- |
-| `5xx` (500, 502, 503, 504, ...)           | yes      | `501 Not Implemented` is permanent and not retried.   |
+| `5xx` (500, 502, 503, 504, ...)           | yes      | `501 Not Implemented` is permanent and not retried. A `Retry-After` header raises that wait, capped at `HORIZON_RETRY_MAX_BACKOFF`. |
 | Network timeout / connection reset/refused | yes      | Per-attempt timeout is `HORIZON_REQUEST_TIMEOUT`.     |
 | `4xx` (400, 404, 429, ...)                | **no**   | Client errors are permanent; returned immediately.    |
 | Caller context canceled / deadline        | no       | Backoff waits are interrupted immediately.            |
@@ -174,8 +174,8 @@ Alerts: `monitoring/alerts/stellar_horizon.yml` (`HorizonCircuitBreakerOpen`,
 `backend/services/stellar/retry_test.go` simulates Horizon failures with
 `httptest` servers: 5xx-then-success, exhausted retries, 4xx/429 not retried,
 response-header timeouts, connection refused, body replay, caller
-cancellation during backoff, breaker tripping mid-retry, and half-open
-recovery. Run with `go test -race ./services/stellar/`.
+cancellation during backoff, breaker tripping mid-retry, half-open
+recovery, and `Retry-After` on 503 (parse, raise-and-cap, honoured wait). Run with `go test -race ./services/stellar/`.
 
 ## Testing
 

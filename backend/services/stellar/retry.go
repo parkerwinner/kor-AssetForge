@@ -7,7 +7,8 @@ package stellar
 // ...) gets the same policy without changes at call sites:
 //
 //   - 5xx responses (except 501) and network errors/timeouts are retried with
-//     exponential backoff (1s, 2s, 4s by default).
+//     exponential backoff (1s, 2s, 4s by default). A Retry-After header on a
+//     retryable 5xx (e.g. 503) raises that wait, capped at MaxBackoff.
 //   - 4xx responses are returned immediately; they are permanent client errors.
 //   - A circuit breaker opens after BreakerThreshold consecutive failed
 //     attempts and rejects requests until BreakerCooldown elapses, so an
@@ -20,6 +21,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -109,6 +112,69 @@ func (c RetryConfig) newBackOff() backoff.BackOff {
 		Multiplier:          2,
 		MaxInterval:         c.MaxBackoff,
 	}
+}
+
+// retryAfterBackOff wraps the exponential schedule so a Retry-After header
+// on a retryable 5xx can raise the next wait (never lower it), capped at
+// MaxBackoff. 429 stays unretried by design; this only applies to 5xx.
+type retryAfterBackOff struct {
+	inner   backoff.BackOff
+	max     time.Duration
+	mu      sync.Mutex
+	pending time.Duration
+}
+
+func (b *retryAfterBackOff) set(d time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if d > b.pending {
+		b.pending = d
+	}
+}
+
+func (b *retryAfterBackOff) NextBackOff() time.Duration {
+	d := b.inner.NextBackOff()
+	b.mu.Lock()
+	if b.pending > d {
+		d = b.pending
+	}
+	b.pending = 0
+	b.mu.Unlock()
+	if b.max > 0 && d > b.max {
+		d = b.max
+	}
+	return d
+}
+
+func (b *retryAfterBackOff) Reset() {
+	b.inner.Reset()
+	b.mu.Lock()
+	b.pending = 0
+	b.mu.Unlock()
+}
+
+// parseRetryAfter reads a Retry-After header (delta-seconds or HTTP-date).
+func parseRetryAfter(resp *http.Response, now time.Time) (time.Duration, bool) {
+	if resp == nil {
+		return 0, false
+	}
+	v := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if v == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs < 0 {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if when, err := http.ParseTime(v); err == nil {
+		if d := when.Sub(now); d > 0 {
+			return d, true
+		}
+		return 0, true
+	}
+	return 0, false
 }
 
 // ============================================================
@@ -287,6 +353,7 @@ func (t *RetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	attempt := 0
 	var lastReason string
+	bo := &retryAfterBackOff{inner: t.cfg.newBackOff(), max: t.cfg.MaxBackoff}
 
 	operation := func() (*http.Response, error) {
 		attempt++
@@ -319,6 +386,9 @@ func (t *RetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if isRetryableStatus(resp.StatusCode) {
 			t.breaker.Failure()
 			lastReason = reasonServerError
+			if wait, ok := parseRetryAfter(resp, time.Now()); ok {
+				bo.set(wait)
+			}
 			return resp, &retryableStatusError{resp: resp}
 		}
 
@@ -347,7 +417,7 @@ func (t *RetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	resp, err := backoff.Retry(ctx, operation,
-		backoff.WithBackOff(t.cfg.newBackOff()),
+		backoff.WithBackOff(bo),
 		backoff.WithMaxTries(maxTries),
 		backoff.WithMaxElapsedTime(0),
 		backoff.WithNotify(notify),

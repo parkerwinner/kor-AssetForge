@@ -243,3 +243,72 @@ func TestHorizonClientUsesRetryTransport(t *testing.T) {
 	assert.Equal(t, "GABC", account.AccountID)
 	assert.EqualValues(t, 2, atomic.LoadInt32(&calls))
 }
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		header string
+		want   time.Duration
+		ok     bool
+	}{
+		{"", 0, false},
+		{"2", 2 * time.Second, true},
+		{"0", 0, true},
+		{"-1", 0, false},
+		{"garbage", 0, false},
+		{now.Add(3 * time.Second).Format(http.TimeFormat), 3 * time.Second, true},
+		{now.Add(-time.Minute).Format(http.TimeFormat), 0, true},
+	}
+	for _, tc := range cases {
+		resp := &http.Response{Header: http.Header{}}
+		if tc.header != "" {
+			resp.Header.Set("Retry-After", tc.header)
+		}
+		got, ok := parseRetryAfter(resp, now)
+		assert.Equal(t, tc.ok, ok, "header %q", tc.header)
+		assert.Equal(t, tc.want, got, "header %q", tc.header)
+	}
+	_, ok := parseRetryAfter(nil, now)
+	assert.False(t, ok)
+}
+
+func TestRetryAfterBackOffRaisesWaitAndCaps(t *testing.T) {
+	cfg := fastConfig()
+	cfg.MaxBackoff = 5 * time.Second
+	bo := &retryAfterBackOff{inner: cfg.newBackOff(), max: cfg.MaxBackoff}
+
+	// No header: plain exponential schedule.
+	assert.Equal(t, cfg.InitialBackoff, bo.NextBackOff())
+
+	// Retry-After raises (never lowers) the next wait, then is consumed.
+	bo.set(2 * time.Second)
+	assert.Equal(t, 2*time.Second, bo.NextBackOff())
+	assert.Less(t, bo.NextBackOff(), 2*time.Second)
+
+	// Capped at MaxBackoff.
+	bo.set(time.Hour)
+	assert.Equal(t, cfg.MaxBackoff, bo.NextBackOff())
+}
+
+func TestRetryAfterOn503IsHonoured(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := fastConfig() // 10ms initial backoff: only Retry-After explains >=900ms
+	client, _ := newTestClient(cfg)
+	start := time.Now()
+	resp, err := client.Get(srv.URL)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, int32(2), calls.Load())
+	assert.GreaterOrEqual(t, time.Since(start), 900*time.Millisecond)
+}
